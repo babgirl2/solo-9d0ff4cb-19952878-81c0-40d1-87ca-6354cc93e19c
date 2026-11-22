@@ -11,6 +11,7 @@ app = Flask(__name__)
 manager = JobManager(
     out_root=os.environ.get("JOB_OUT_DIR", os.path.join(BASE_DIR, "..", "data", "jobs")),
     monitor_interval=float(os.environ.get("JOB_MONITOR_INTERVAL", "0.2")),
+    diag_grace=float(os.environ.get("JOB_DIAG_GRACE", "2.0")),
 )
 
 
@@ -40,9 +41,11 @@ def create_job():
         delay = _number(data, "delay", 1.0, 0.0, 30.0)
         # 测试钩子：模拟停止确认耗时（默认 0，页面不展示）
         pause_confirm_delay = _number(data, "pause_confirm_delay", 0.0, 0.0, 60.0)
+        fault = bool(data.get("fault", False))
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
-    job = manager.start_job(limit, total, workers, delay, pause_confirm_delay)
+    job = manager.start_job(limit, total, workers, delay, pause_confirm_delay,
+                            fault=fault)
     return jsonify(snapshot(job)), 201
 
 
@@ -57,6 +60,15 @@ def get_job(job_id):
     if job is None:
         return jsonify({"error": "作业不存在"}), 404
     return jsonify(snapshot(job))
+
+
+@app.get("/api/jobs/<job_id>/diagnostics")
+def job_diagnostics(job_id):
+    """退出诊断：按工作进程列出未落盘的图片编号和实际退出码/终止信号。"""
+    diag = manager.diagnostics(job_id)
+    if diag is None:
+        return jsonify({"error": "作业不存在"}), 404
+    return jsonify(diag)
 
 
 @app.post("/api/jobs/<job_id>/pause")

@@ -142,6 +142,11 @@ def test_c(base):
     check("C1 超时终止", final["state"] == "TIMEOUT", "state=%s" % final["state"])
     check("C2 超时时刻≈3s", abs(dt - 3) < 1.0, "%.2fs" % dt)
     check("C3 进程组清空", len(final["processes"]) == 0)
+    d = wait_diag_ready(base, jid, 6)
+    check("C4 超时作业诊断就绪且进程标为作业台终止",
+          d["phase"] == "READY" and d["console_terminated"]
+          and all(w["console_killed"] for w in d["workers"]),
+          "killed=%s" % [w["console_killed"] for w in d["workers"]])
     return jid
 
 
@@ -184,6 +189,116 @@ def test_e(base, completed_id, timeout_id):
           t_after["state"] == "TIMEOUT" and len(t_after["processes"]) == 0)
 
 
+def read_diagnostics(base, jid):
+    st, body = api(base, "GET", "/api/jobs/%s/diagnostics" % jid)
+    assert st == 200, body
+    return body
+
+
+def wait_diag_ready(base, jid, timeout_s):
+    return wait_for_diag(base, jid, lambda d: d["phase"] == "READY", timeout_s)
+
+
+def wait_for_diag(base, jid, pred, timeout_s, interval=0.2):
+    deadline = time.time() + timeout_s
+    last = None
+    while time.time() < deadline:
+        last = read_diagnostics(base, jid)
+        if pred(last):
+            return last
+        time.sleep(interval)
+    return last
+
+
+def test_f(base):
+    """样例故障：首个工作进程出 1 张图后以非零码退出，其余照常，诊断能定位。"""
+    print("== F. 样例故障 + 退出诊断 ==")
+    st, j = api(base, "POST", "/api/jobs",
+                {"limit": 30, "total": 9, "workers": 3, "delay": 0.4, "fault": True})
+    jid = j["id"]
+    check("F1 创建带故障的作业", st == 201 and j["fault"] is True)
+    not_ended = read_diagnostics(base, jid)
+    check("F2 作业未结束时诊断不宣称已就绪",
+          not_ended["phase"] == "NOT_EXITED", "phase=%s" % not_ended["phase"])
+    final = wait_for(base, jid, lambda b: b["ended"], 25)
+    check("F3 作业按失败结束", final["state"] == "FAILED", "state=%s" % final["state"])
+    d = wait_diag_ready(base, jid, 8)
+    check("F4 诊断就绪", d["phase"] == "READY", "phase=%s" % d["phase"])
+    bad = [w for w in d["workers"] if w["worker"] == 0]
+    others = [w for w in d["workers"] if w["worker"] != 0]
+    ok_row = bool(bad) and bad[0]["exit"] == {"kind": "exited", "code": 3}
+    check("F5 首个工作进程退出码 3", ok_row,
+          "exit=%s" % (bad[0]["exit"] if bad else None))
+    check("F6 首个工作进程只落盘 1 张，未落盘编号与编号段互斥",
+          bool(bad) and bad[0]["done"] == 1 and bad[0]["missing"] == [3, 6],
+          "done=%s missing=%s" % (bad and bad[0]["done"], bad and bad[0]["missing"]))
+    check("F7 其余工作进程正常退出码 0 且全部落盘",
+          len(others) == 2 and all(w["exit"] == {"kind": "exited", "code": 0}
+                                   and w["missing"] == [] for w in others),
+          "others=%s" % [(w["worker"], w["exit"], w["missing"]) for w in others])
+    check("F8 先查的进程指向首个工作进程",
+          d["first_to_check"] and d["first_to_check"]["worker"] == 0
+          and not d["first_to_check"]["console_killed"],
+          "first=%s" % d["first_to_check"])
+    check("F9 未落盘汇总为 2 张", d["missing_count"] == 2 and d["missing_total"] == [3, 6],
+          "missing=%s" % d["missing_total"])
+    check("F10 全部已落盘编号确实存在",
+          sorted(set(range(9)) - set(d["missing_total"])) == [0, 1, 2, 4, 5, 7, 8])
+    return jid
+
+
+def test_g(base):
+    """同一批先异常退出、后超时：异常进程保留自身退出码，其余标为作业台超时终止。"""
+    print("== G. 先异常退出后超时 ==")
+    st, j = api(base, "POST", "/api/jobs",
+                {"limit": 4, "total": 60, "workers": 3, "delay": 1.0, "fault": True})
+    jid = j["id"]
+    t0 = time.time()
+    final = wait_for(base, jid, lambda b: b["ended"], 15)
+    check("G1 作业按超时结束", final["state"] == "TIMEOUT", "state=%s" % final["state"])
+    check("G2 超时时刻≈4s", abs((final["ended_at"] - t0) - 4) < 1.2,
+          "%.2fs" % (final["ended_at"] - t0))
+    d = wait_diag_ready(base, jid, 8)
+    by_w = {w["worker"]: w for w in d["workers"]}
+    w0 = by_w.get(0, {})
+    check("G3 首个工作进程保留自身退出码 3（先退出）",
+          w0.get("exit") == {"kind": "exited", "code": 3}, "exit=%s" % w0.get("exit"))
+    check("G4 首个工作进程未被标成作业台终止", w0.get("console_killed") is False)
+    killed = [w for w in d["workers"] if w["worker"] != 0]
+    check("G5 其余工作进程标为作业台超时终止",
+          len(killed) == 2 and all(w["console_killed"] for w in killed)
+          and all(w["exit"] == {"kind": "signaled", "signal": 9,
+                                "signal_name": "SIGKILL"} for w in killed),
+          "others=%s" % [(w["worker"], w["exit"], w["console_killed"]) for w in killed])
+    check("G6 作业级标记发过超时终止", d["console_terminated"] is True)
+    check("G7 先查异常退出的进程而非被强杀的",
+          d["first_to_check"] and d["first_to_check"]["worker"] == 0
+          and not d["first_to_check"]["console_killed"],
+          "first=%s" % d["first_to_check"])
+    all_missing = [i for w in d["workers"] for i in w["missing"]]
+    covered = sorted(set(all_missing))
+    check("G8 各进程未落盘编号无重叠，合并后与作业级汇总一致",
+          len(all_missing) == len(covered) and covered == d["missing_total"],
+          "missing=%d unique=%d" % (len(all_missing), len(covered)))
+    return jid
+
+
+def test_h(base, normal_id):
+    """正常作业的诊断：退出码 0、无异常、入口只读。"""
+    print("== H. 正常作业诊断 ==")
+    d = wait_diag_ready(base, normal_id, 8)
+    check("H1 已完成作业诊断就绪", d["phase"] == "READY", "phase=%s" % d["phase"])
+    check("H2 各工作进程都退出码 0",
+          len(d["workers"]) == 3
+          and all(w["exit"] == {"kind": "exited", "code": 0} for w in d["workers"]))
+    check("H3 无未落盘编号", d["missing_count"] == 0 and d["missing_total"] == [])
+    check("H4 没有作业台终止标记", d["console_terminated"] is False
+          and not any(w["console_killed"] for w in d["workers"]))
+    check("H5 没有先查的异常进程", d["first_to_check"] is None)
+    st, body = api(base, "GET", "/api/jobs/doesnotexist/diagnostics")
+    check("H6 不存在的作业返回 404", st == 404, "status=%s" % st)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default="http://127.0.0.1:8000")
@@ -195,6 +310,9 @@ def main():
     timeout_id = test_c(base)
     test_d(base)
     test_e(base, completed_id, timeout_id)
+    test_f(base)
+    test_g(base)
+    test_h(base, completed_id)
 
     print("=" * 50)
     if FAILURES:

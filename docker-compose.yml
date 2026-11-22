@@ -10,6 +10,8 @@ services:
     environment:
       JOB_OUT_DIR: /data/jobs
       JOB_MONITOR_INTERVAL: "0.2"
+      # 整组退出后等待退出结果收齐的上限（秒），超时仍未收齐则标"未能确认"
+      JOB_DIAG_GRACE: "2.0"
     volumes:
       - jobs-data:/data/jobs
     restart: unless-stopped

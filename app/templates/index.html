@@ -27,22 +27,37 @@
   .bar { background: #e4e7eb; border-radius: 4px; height: 10px; width: 140px; overflow: hidden; display: inline-block; vertical-align: middle; }
   .bar > div { background: #2680c2; height: 100%; }
   .small { font-size: 12px; color: #52606d; }
+  .check { flex-direction: row; align-items: center; gap: 6px; padding-bottom: 7px; }
+  .check input { width: auto; }
+  .diag { background: #f8fafc; border: 1px solid #e4e7eb; border-radius: 8px; padding: 12px 16px; margin: 4px 0 14px; }
+  .diag h2 { font-size: 16px; margin: 0 0 6px; }
+  .diag .meta { font-size: 13px; color: #334e68; margin: 4px 0; }
+  .diag table { font-size: 13px; margin-top: 6px; }
+  .diag th, .diag td { padding: 6px 8px; }
+  .warn { color: #b45309; font-weight: 600; }
+  .bad { color: #b91c1c; font-weight: 600; }
+  .ok { color: #15803d; }
+  code.mono { font-family: "SFMono-Regular", Consolas, monospace; font-size: 12px; word-break: break-all; }
 </style>
 </head>
 <body>
 <h1>缩略图批作业台</h1>
 <p class="hint">值班流程：先「暂停」停住写盘（全部存活进程停住后才显示「已暂停」并停止计时）→ 核对进度 →「继续」让原进程按剩余时限接着跑。
-运行中或暂停确认中，时限一到即强杀整个进程组并报超时；作业结束后，迟到的暂停/继续不会改动结果。</p>
+运行中或暂停确认中，时限一到即强杀整个进程组并报超时；作业结束后，迟到的暂停/继续不会改动结果。<br>
+整组退出后，点作业行里的「诊断」按工作进程查看未落盘的图片编号和实际退出码/终止信号；
+退出结果尚在收集时页面显示「待确认」，被作业台超时终止的进程会单独标出。</p>
 
 <form id="create-form">
   <label>运行时限（秒）<input name="limit" type="number" step="1" min="1" max="3600" value="30"></label>
   <label>缩略图总数<input name="total" type="number" step="1" min="1" max="500" value="12"></label>
   <label>工作进程数<input name="workers" type="number" step="1" min="1" max="8" value="3"></label>
   <label>每张耗时（秒）<input name="delay" type="number" step="0.1" min="0" max="30" value="1.0"></label>
+  <label class="check"><input name="fault" type="checkbox"> 样例故障（首个工作进程出 1 张图后以退出码 3 退出）</label>
   <button type="submit">启动转换样例</button>
 </form>
 
 <div id="note"></div>
+<div id="diag"></div>
 
 <table>
   <thead>
@@ -56,6 +71,7 @@
 const rowsEl = document.getElementById('rows');
 const noteEl = document.getElementById('note');
 let noteTimer = null;
+let diagJobId = null;
 
 function showNote(text, ok) {
   noteEl.textContent = text || '';
@@ -97,9 +113,87 @@ function render(jobs) {
     br.className = 'ghost';
     br.disabled = j.state !== 'PAUSED';
     br.onclick = () => act(j.id, 'resume');
-    ops.append(bp, ' ', br);
+    const bd = document.createElement('button');
+    bd.textContent = '诊断';
+    bd.className = 'ghost';
+    bd.disabled = !j.ended;
+    bd.title = j.ended ? '按工作进程查看未落盘编号和退出结果' : '整组退出后可查看';
+    bd.onclick = () => openDiag(j.id);
+    ops.append(bp, ' ', br, ' ', bd);
     rowsEl.appendChild(tr);
   }
+}
+
+function exitText(w) {
+  if (!w.exit) return '<span class="warn">' + w.status_label + '</span>';
+  if (w.exit.kind === 'exited') {
+    return '<span class="' + (w.exit.code === 0 ? 'ok' : 'bad') + '">退出码 ' +
+      w.exit.code + '</span>';
+  }
+  if (w.exit.kind === 'signaled') {
+    const label = w.exit.signal_name + ' (' + w.exit.signal + ')';
+    return w.console_killed
+      ? '<span class="bad">' + label + ' · 作业台超时终止</span>'
+      : '<span class="bad">终止信号 ' + label + '</span>';
+  }
+  return '<span class="warn">' + w.status_label + '</span>';
+}
+
+function openDiag(id) {
+  diagJobId = id;
+  loadDiag();
+}
+
+function closeDiag() {
+  diagJobId = null;
+  document.getElementById('diag').innerHTML = '';
+}
+
+async function loadDiag() {
+  if (!diagJobId) return;
+  let d;
+  try {
+    const r = await fetch('/api/jobs/' + diagJobId + '/diagnostics');
+    if (!r.ok) { closeDiag(); return; }
+    d = await r.json();
+  } catch (e) { return; }
+  const first = d.first_to_check
+    ? '<p class="meta">先查：工作进程 #' + d.first_to_check.worker + '（pid ' +
+      d.first_to_check.pid + '）—— ' + d.first_to_check.reason + '</p>'
+    : '<p class="meta">没有可归因到单个进程的异常退出。</p>';
+  const head = '<div class="meta">作业 <b>' + d.job_id + '</b> · 状态 ' + d.state_label +
+    ' · 诊断：<b class="' + (d.phase === 'READY' ? 'ok' : 'warn') + '">' +
+    d.phase_label + '</b></div>' +
+    (d.console_terminated
+      ? '<div class="meta bad">作业台已发过超时终止（SIGKILL 整组），被强杀的进程单独标注为「作业台超时终止」。</div>'
+      : '');
+  let rows = '';
+  for (const w of d.workers) {
+    rows += '<tr>' +
+      '<td>#' + w.worker + '</td>' +
+      '<td>' + (w.pid === null ? '—' : w.pid) + '</td>' +
+      '<td>' + w.done + '/' + w.assigned_count + '</td>' +
+      '<td><code class="mono">' + (w.missing.length ? w.missing.join(', ') : '无') + '</code></td>' +
+      '<td>' + exitText(w) + '</td>' +
+      '</tr>';
+  }
+  const missingAll = d.missing_count
+    ? '<div class="meta">全作业未落盘共 <b>' + d.missing_count + '</b> 张：<code class="mono">' +
+      d.missing_total.join(', ') + '</code></div>'
+    : '<div class="meta ok">所有编号均已落盘。</div>';
+  document.getElementById('diag').innerHTML =
+    '<div class="diag">' +
+      '<h2>退出诊断</h2>' + head + first + missingAll +
+      '<table><thead><tr><th>工作进程</th><th>PID</th><th>已落盘/负责</th>' +
+      '<th>未落盘编号</th><th>退出结果</th></tr></thead><tbody>' + rows + '</tbody></table>' +
+      (d.phase === 'COLLECTING'
+        ? '<p class="small warn">退出结果还在收集，页面显示「待确认」，收齐后自动更新。</p>'
+        : '') +
+      (d.phase === 'READY' && d.subreaper === false
+        ? '<p class="small">提示：当前环境未能启用 child subreaper，部分退出结果可能无法确认。</p>'
+        : '') +
+      '<p class="small"><button class="ghost" onclick="closeDiag()">收起</button></p>' +
+    '</div>';
 }
 
 async function refresh() {
@@ -124,6 +218,7 @@ document.getElementById('create-form').addEventListener('submit', async (ev) => 
     total: Number(fd.get('total')),
     workers: Number(fd.get('workers')),
     delay: Number(fd.get('delay')),
+    fault: fd.get('fault') === 'on',
   };
   const r = await fetch('/api/jobs', {
     method: 'POST',
@@ -136,7 +231,7 @@ document.getElementById('create-form').addEventListener('submit', async (ev) => 
 });
 
 refresh();
-setInterval(refresh, 1000);
+setInterval(() => { refresh(); if (diagJobId) loadDiag(); }, 1000);
 </script>
 </body>
 </html>
